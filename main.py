@@ -6,7 +6,7 @@ exactly one reply line holding its orders. Orders decided on a bar fill at
 the next bar's open, so nothing here peeks ahead: every signal uses closes
 from batches already received.
 
-Strategy (v1 baseline):
+Strategy (v2: v1 plus volatility-targeted sizing and a trailing stop):
   - Every 6 bars, score each symbol by volatility-normalised log returns over
     the 3/6/12/24-bar horizons that history so far allows (cold start: the
     final window is only 72 bars, so early decisions use short horizons).
@@ -18,6 +18,12 @@ Strategy (v1 baseline):
     without betting the account on a downtrend.
   - Hard de-risking: a position down 7% from cost is sold; account drawdown
     past 5% halves exposure, past 9% exits everything for a 12-bar cooldown.
+  - v2 sizing: each name's weight is inversely proportional to its realised
+    hourly volatility (clamped), normalised to the same total exposure, so
+    a wild memecoin never gets the same dollars as a calm major. A trailing
+    stop sells a position that falls 6% from its peak value once it has been
+    at least 2% in profit, locking in trend gains the fixed stop would give
+    back.
   - Rebalancing sells first and tops up buys from cash on hand, deferring the
     rest one bar (sell proceeds never fund same-reply buys). Small deficits
     are ignored to avoid fee churn (10 bps fee + 5 bps slippage per side).
@@ -36,6 +42,11 @@ FULL_EXPOSURE = 0.72
 PROBE_WEIGHT = 0.04
 SCORE_FLOOR = 0.35
 STOP_LOSS = 0.93
+TRAIL_STOP = 0.94
+TRAIL_ARM = 1.02
+VOL_FLOOR = 0.004
+VOL_CAP = 0.03
+MIN_WEIGHT = 0.08
 DD_HALVE = 0.05
 DD_EXIT = 0.09
 COOLDOWN_BARS = 12
@@ -63,6 +74,7 @@ class Bot:
         self.pending_target = None
         self.cooldown_until = -1
         self.order_counter = 0
+        self.position_peak = {}
 
     def value(self, symbol, qty):
         bar = self.latest.get(symbol)
@@ -161,8 +173,18 @@ class Bot:
         drawdown = 1.0 - self.equity / self.peak_equity if self.peak_equity else 0.0
         if drawdown > DD_HALVE:
             exposure *= 0.5
-        per_name = min(MAX_WEIGHT, exposure / len(chosen))
-        return {symbol: per_name for symbol in chosen}
+        # Volatility-targeted sizing: inverse-vol weights, normalised to the
+        # exposure budget, each clamped to [MIN_WEIGHT, MAX_WEIGHT].
+        inverse = {}
+        for symbol in chosen:
+            vol = min(max(self.volatility(symbol), VOL_FLOOR), VOL_CAP)
+            inverse[symbol] = 1.0 / vol
+        total_inverse = sum(inverse.values())
+        weights = {}
+        for symbol in chosen:
+            raw = exposure * inverse[symbol] / total_inverse
+            weights[symbol] = min(MAX_WEIGHT, max(MIN_WEIGHT, raw))
+        return weights
 
     def make_order(self, side, symbol, amount):
         self.order_counter += 1
@@ -219,7 +241,14 @@ class Bot:
         orders = []
         for symbol, pos in sorted(self.positions.items()):
             have = self.value(symbol, pos["qty"])
-            if pos["cost"] > 0 and have < STOP_LOSS * pos["cost"]:
+            peak = self.position_peak.get(symbol, have)
+            hard_stop = pos["cost"] > 0 and have < STOP_LOSS * pos["cost"]
+            trailing = (
+                pos["cost"] > 0
+                and peak > TRAIL_ARM * pos["cost"]
+                and have < TRAIL_STOP * peak
+            )
+            if hard_stop or trailing:
                 orders.append(self.make_order("sell", symbol, pos["qty"]))
         return orders
 
@@ -238,6 +267,12 @@ class Bot:
             for p in account["positions"]
         }
         self.peak_equity = max(self.peak_equity, self.equity)
+        for symbol in list(self.position_peak):
+            if symbol not in self.positions:
+                del self.position_peak[symbol]
+        for symbol, pos in self.positions.items():
+            have = self.value(symbol, pos["qty"])
+            self.position_peak[symbol] = max(self.position_peak.get(symbol, 0), have)
         for fill in batch.get("fills", []):
             if fill.get("status") == "filled":
                 self.filled_trades += 1
